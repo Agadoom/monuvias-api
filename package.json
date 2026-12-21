@@ -1,0 +1,13 @@
+{
+  "name": "monuvias-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Backend Monuvias — API d'analyse de photos touristiques",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
