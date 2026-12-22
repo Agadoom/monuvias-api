@@ -122,7 +122,7 @@ async function initDb() {
     CREATE TABLE IF NOT EXISTS passes (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      type TEXT NOT NULL DEFAULT 'manual',
+      type TEXT NOT NULL CHECK (type IN ('day','week','month')),
       starts_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       expires_at TIMESTAMPTZ NOT NULL,
       source TEXT NOT NULL DEFAULT 'manual',
@@ -370,3 +370,808 @@ async function chargeForAnalysis(userId) {
     client.release();
   }
 }
+
+async function handleRegister(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const email = normalizeEmail(body.email);
+  validateCredentials(email, body.password);
+  const displayName = typeof body.displayName === "string" ? body.displayName.slice(0, 80) : null;
+  const passwordHash = await bcrypt.hash(body.password, 10);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const userRes = await client.query(
+      "INSERT INTO users (email, display_name, password_hash) VALUES ($1,$2,$3) RETURNING id, email",
+      [email, displayName, passwordHash]
+    );
+    const user = userRes.rows[0];
+    await client.query("INSERT INTO wallets (user_id, balance) VALUES ($1,$2)", [user.id, SIGNUP_CREDITS]);
+    await client.query(
+      "INSERT INTO credit_transactions (user_id, kind, delta, balance_after, reference) VALUES ($1,'signup_grant',$2,$2,'signup')",
+      [user.id, SIGNUP_CREDITS]
+    );
+    await client.query("COMMIT");
+    return sendJson(res, 201, {
+      ok: true,
+      user: { id: user.id, email: user.email },
+      token: signToken(user),
+      balance: SIGNUP_CREDITS,
+      activePass: null,
+    });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    if (e.code === "23505") {
+      throw new HttpError(409, "EMAIL_EXISTS", "Un compte existe déjà avec cet e-mail. Connecte-toi.");
+    }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function handleLogin(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const email = normalizeEmail(body.email);
+  if (!email || typeof body.password !== "string") {
+    throw new HttpError(400, "INVALID_REQUEST", "E-mail et mot de passe requis.");
+  }
+  const userRes = await pool.query("SELECT id, email, password_hash FROM users WHERE email = $1", [email]);
+  const user = userRes.rows[0];
+  const valid = user && (await bcrypt.compare(body.password, user.password_hash));
+  if (!valid) {
+    throw new HttpError(401, "INVALID_CREDENTIALS", "E-mail ou mot de passe incorrect.");
+  }
+  const state = await getUserState(user.id);
+  return sendJson(res, 200, {
+    ok: true,
+    user: { id: user.id, email: user.email },
+    token: signToken(user),
+    balance: state.balance,
+    activePass: state.activePass,
+  });
+}
+
+async function handleForgotPassword(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const language = body.language === "en" ? "en" : "fr";
+  const email = normalizeEmail(body.email);
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(
+      400,
+      "INVALID_EMAIL",
+      localized(language, "Adresse e-mail invalide.", "Invalid email address.")
+    );
+  }
+
+  if (!BREVO_API_KEY || !MAIL_FROM_EMAIL) {
+    throw new HttpError(
+      503,
+      "MAIL_NOT_CONFIGURED",
+      localized(language, "Service e-mail non configuré.", "Email service is not configured.")
+    );
+  }
+
+  assertResetNotRateLimited(`${email}|${getClientIp(req)}`, language);
+
+  const genericMessage = localized(
+    language,
+    "Si un compte existe avec cet e-mail, un code de réinitialisation vient d'être envoyé.",
+    "If an account exists with this email, a reset code has just been sent."
+  );
+
+  const userRes = await pool.query("SELECT id, email FROM users WHERE email = $1", [email]);
+  const user = userRes.rows[0];
+  if (!user) {
+    return sendJson(res, 200, {
+      ok: true,
+      message: genericMessage,
+      expiresInMinutes: RESET_CODE_TTL_MINUTES,
+    });
+  }
+
+  const code = crypto.randomInt(0, 1000000).toString().padStart(6, "0");
+  const codeHash = hashResetCode(email, code);
+  const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
+
+  await pool.query(
+    "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND used_at IS NULL",
+    [user.id]
+  );
+  await pool.query(
+    "INSERT INTO password_resets (user_id, email, code_hash, expires_at) VALUES ($1,$2,$3,$4)",
+    [user.id, email, codeHash, expiresAt]
+  );
+
+  try {
+    await sendResetEmailWithBrevo(email, code, language);
+  } catch (e) {
+    await pool.query(
+      "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
+      [user.id, codeHash]
+    ).catch(() => {});
+    throw e;
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    message: genericMessage,
+    expiresInMinutes: RESET_CODE_TTL_MINUTES,
+  });
+}
+
+async function handleResetPassword(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const language = body.language === "en" ? "en" : "fr";
+  const email = normalizeEmail(body.email);
+  const code = typeof body.code === "string" ? body.code.trim() : String(body.code ?? "").trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(
+      400,
+      "INVALID_EMAIL",
+      localized(language, "Adresse e-mail invalide.", "Invalid email address.")
+    );
+  }
+  if (!/^\d{6}$/.test(code)) {
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code de réinitialisation invalide.", "Invalid reset code.")
+    );
+  }
+  if (typeof body.newPassword !== "string" || body.newPassword.length < 6) {
+    throw new HttpError(
+      400,
+      "INVALID_PASSWORD",
+      localized(language, "Mot de passe trop court (6 caractères minimum).", "Password is too short (6 characters minimum).")
+    );
+  }
+
+  const resetRes = await pool.query(
+    `SELECT r.id, r.user_id, r.code_hash, r.attempts
+     FROM password_resets r
+     JOIN users u ON u.id = r.user_id
+     WHERE r.email = $1 AND r.used_at IS NULL AND r.expires_at > now()
+     ORDER BY r.created_at DESC
+     LIMIT 1`,
+    [email]
+  );
+  const reset = resetRes.rows[0];
+
+  if (!reset) {
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code invalide ou expiré.", "Code invalid or expired.")
+    );
+  }
+
+  if (reset.attempts >= RESET_MAX_ATTEMPTS) {
+    await pool.query("UPDATE password_resets SET used_at = now() WHERE id = $1", [reset.id]);
+    throw new HttpError(
+      400,
+      "RESET_CODE_EXHAUSTED",
+      localized(language, "Code expiré. Demande un nouveau code.", "Code expired. Request a new code.")
+    );
+  }
+
+  if (!hashesEqual(hashResetCode(email, code), reset.code_hash)) {
+    const attempts = reset.attempts + 1;
+    await pool.query(
+      `UPDATE password_resets
+       SET attempts = $1,
+           used_at = CASE WHEN $1 >= $2 THEN now() ELSE used_at END
+       WHERE id = $3`,
+      [attempts, RESET_MAX_ATTEMPTS, reset.id]
+    );
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code invalide ou expiré.", "Code invalid or expired.")
+    );
+  }
+
+  const passwordHash = await bcrypt.hash(body.newPassword, 10);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, reset.user_id]);
+    await client.query(
+      "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND used_at IS NULL",
+      [reset.user_id]
+    );
+    await client.query("COMMIT");
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    message: localized(
+      language,
+      "Mot de passe réinitialisé. Connecte-toi avec ton nouveau mot de passe.",
+      "Password reset. Sign in with your new password."
+    ),
+  });
+}
+
+async function handleMe(req, res) {
+  requireDb();
+  const authUser = authenticate(req);
+  const userRes = await pool.query("SELECT id, email, display_name, created_at FROM users WHERE id = $1", [authUser.id]);
+  const user = userRes.rows[0];
+  if (!user) throw new HttpError(404, "USER_NOT_FOUND", "Utilisateur introuvable.");
+  const state = await getUserState(user.id);
+  return sendJson(res, 200, { ok: true, user, balance: state.balance, activePass: state.activePass });
+}
+
+async function handleReward(req, res) {
+  requireDb();
+  const authUser = authenticate(req);
+  const body = await readBody(req);
+  const reference = typeof body.rewardId === "string" ? body.rewardId.slice(0, 100) : "admob_rewarded";
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "INSERT INTO wallets (user_id, balance) VALUES ($1,$2) ON CONFLICT (user_id) DO NOTHING",
+      [authUser.id, SIGNUP_CREDITS]
+    );
+    const walletRes = await client.query("SELECT balance FROM wallets WHERE user_id = $1 FOR UPDATE", [authUser.id]);
+    const balance = walletRes.rows[0].balance + 1;
+    await client.query("UPDATE wallets SET balance = $2, updated_at = now() WHERE user_id = $1", [authUser.id, balance]);
+    await client.query(
+      "INSERT INTO credit_transactions (user_id, kind, delta, balance_after, reference) VALUES ($1,'rewarded_ad',1,$2,$3)",
+      [authUser.id, balance, reference]
+    );
+    await client.query("COMMIT");
+    const state = await getUserState(authUser.id);
+    return sendJson(res, 200, { ok: true, balance: state.balance, activePass: state.activePass });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function handleActivatePass(req, res) {
+  requireDb();
+  const authUser = authenticate(req);
+  if (!ALLOW_MANUAL_PASSES) {
+    throw new HttpError(403, "MANUAL_PASSES_DISABLED", "Activation manuelle désactivée (paiement vérifié requis en production).");
+  }
+  const body = await readBody(req);
+  const type = body.type;
+  if (!Object.prototype.hasOwnProperty.call(PASS_DURATIONS_DAYS, type)) {
+    throw new HttpError(400, "INVALID_PASS_TYPE", "Type de pass invalide (day, week ou month).");
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const currentRes = await client.query(
+      `SELECT expires_at FROM passes WHERE user_id = $1 AND expires_at > now() ORDER BY expires_at DESC LIMIT 1 FOR UPDATE`,
+      [authUser.id]
+    );
+    const now = new Date();
+    const start = currentRes.rows.length && new Date(currentRes.rows[0].expires_at) > now
+      ? new Date(currentRes.rows[0].expires_at)
+      : now;
+    const expires = new Date(start.getTime() + PASS_DURATIONS_DAYS[type] * 24 * 3600 * 1000);
+    await client.query(
+      "INSERT INTO passes (user_id, type, starts_at, expires_at, source) VALUES ($1,$2,$3,$4,'manual')",
+      [authUser.id, type, start, expires]
+    );
+    await client.query("COMMIT");
+    const state = await getUserState(authUser.id);
+    return sendJson(res, 200, { ok: true, balance: state.balance, activePass: state.activePass });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+function cleanString(value, maxLength = 600) {
+  if (value === null || value === undefined) return "";
+  return String(value).trim().slice(0, maxLength);
+}
+
+function cleanNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function validHttpUrl(value) {
+  const urlText = cleanString(value, 500);
+  if (!urlText) return "";
+  try {
+    const url = new URL(urlText);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function detectImageMimeType(imageBase64, declaredMimeType) {
+  const declared = cleanString(declaredMimeType, 100).toLowerCase().split(";")[0].trim();
+  if (declared.startsWith("image/")) return declared;
+
+  try {
+    const bytes = Buffer.from(String(imageBase64).slice(0, 48), "base64");
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+    if (
+      bytes.toString("ascii", 0, 4) === "RIFF" &&
+      bytes.toString("ascii", 8, 12) === "WEBP"
+    ) {
+      return "image/webp";
+    }
+  } catch (_) {
+    // On retombe sur JPEG, format envoyé par l'app Android.
+  }
+  return "image/jpeg";
+}
+
+function demoAnalysis(language) {
+  return {
+    type: localized(language, "lieu", "place"),
+    title: localized(language, "Analyse de démonstration", "Demo analysis"),
+    summary: localized(
+      language,
+      "Le backend Monuvias a bien reçu la photo. La vraie identification touristique sera branchée à l'étape suivante (clé IA côté serveur).",
+      "The Monuvias backend received your photo. Real tourist identification will be connected in the next step (server-side AI key)."
+    ),
+    city: "",
+    country: "",
+    location: localized(language, "À confirmer", "To be confirmed"),
+    yearBuilt: "",
+    heightM: 0,
+    latitude: 0,
+    longitude: 0,
+    openingHours: localized(language, "À vérifier", "To be checked"),
+    officialLink: "",
+    confidence: null,
+  };
+}
+
+function normalizeAnalysis(raw, language) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const city = cleanString(source.city, 120);
+  const country = cleanString(source.country, 120);
+  const fallbackLocation = [city, country].filter(Boolean).join(", ");
+
+  let latitude = cleanNumber(source.latitude);
+  let longitude = cleanNumber(source.longitude);
+  if (
+    latitude === null || longitude === null ||
+    latitude < -90 || latitude > 90 ||
+    longitude < -180 || longitude > 180 ||
+    (latitude === 0 && longitude === 0)
+  ) {
+    latitude = 0;
+    longitude = 0;
+  }
+
+  const heightNumber = cleanNumber(source.heightM);
+  const heightM = heightNumber !== null && heightNumber > 0 && heightNumber <= 10000
+    ? heightNumber
+    : 0;
+
+  let confidence = cleanNumber(source.confidence);
+  if (confidence === null) confidence = 0;
+  confidence = Math.max(0, Math.min(1, confidence));
+
+  return {
+    type: cleanString(source.type, 80) || localized(language, "lieu", "place"),
+    title: cleanString(source.title, 180) || localized(language, "Lieu détecté", "Detected place"),
+    summary:
+      cleanString(source.summary || source.about, 1800) ||
+      localized(
+        language,
+        "Aucune description fiable n'a pu être générée pour ce lieu pour le moment.",
+        "No reliable description could be generated for this place yet."
+      ),
+    city,
+    country,
+    location:
+      cleanString(source.location, 240) ||
+      fallbackLocation ||
+      localized(language, "À confirmer", "To be confirmed"),
+    yearBuilt: cleanString(source.yearBuilt, 60),
+    heightM,
+    latitude,
+    longitude,
+    openingHours:
+      cleanString(source.openingHours, 300) ||
+      localized(language, "À vérifier", "To be checked"),
+    officialLink: validHttpUrl(source.officialLink),
+    confidence,
+  };
+}
+
+function extractJsonObject(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch (_) {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+async function analyzeWithGemini(imageBase64, mimeType, language) {
+  const targetLanguage = language === "en" ? "English" : "French";
+  const prompt = [
+    "You are the identification engine of Monuvias, a tourist guide app.",
+    "Analyze the user's photo and identify the main place, monument, sign, menu item, dish, product, or tourist subject visible in it.",
+    `Write the title, summary, type and openingHours in ${targetLanguage}. Keep proper nouns in their usual local form when appropriate.`,
+    "Be factual and conservative: do not invent details you are not reasonably confident about.",
+    "Return empty strings for unknown text fields, 0 for unknown numbers, and a low confidence when identification is uncertain.",
+    "yearBuilt must be a short string such as \"1889\", \"80 AD\", or \"\" if unknown.",
+    "heightM is the height in metres of the building, monument or structure, or 0 if not applicable/unknown.",
+    "latitude and longitude must be decimal coordinates of the identified place, or 0,0 if unknown.",
+    "openingHours should be concise and in the target language; use \"\" if you are not confident.",
+    "officialLink must be a well-known official website URL only if you are confident it exists; otherwise use \"\".",
+    "summary must be a short tourist description of 3 to 4 sentences, without markdown.",
+    "confidence must be between 0 and 1.",
+  ].join("\n");
+
+  const responseSchema = {
+    type: "OBJECT",
+    properties: {
+      type: { type: "STRING" },
+      title: { type: "STRING" },
+      summary: { type: "STRING" },
+      city: { type: "STRING" },
+      country: { type: "STRING" },
+      location: { type: "STRING" },
+      yearBuilt: { type: "STRING" },
+      heightM: { type: "NUMBER" },
+      latitude: { type: "NUMBER" },
+      longitude: { type: "NUMBER" },
+      openingHours: { type: "STRING" },
+      officialLink: { type: "STRING" },
+      confidence: { type: "NUMBER" },
+    },
+    required: [
+      "type",
+      "title",
+      "summary",
+      "city",
+      "country",
+      "location",
+      "yearBuilt",
+      "heightM",
+      "latitude",
+      "longitude",
+      "openingHours",
+      "officialLink",
+      "confidence",
+    ],
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  try {
+    const geminiUrl =
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`;
+    const geminiResponse = await fetch(geminiUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType, data: imageBase64 } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 1600,
+          responseMimeType: "application/json",
+          responseSchema,
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    if (!geminiResponse.ok) {
+      console.error(`Gemini a répondu avec le statut ${geminiResponse.status}`);
+      throw new HttpError(
+        502,
+        "AI_PROVIDER_ERROR",
+        localized(
+          language,
+          "Le service d'analyse IA est temporairement indisponible. Réessaie dans un instant.",
+          "The AI analysis service is temporarily unavailable. Please try again shortly."
+        )
+      );
+    }
+
+    const data = await geminiResponse.json().catch(() => null);
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const text = parts
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .join("\n")
+      .trim();
+    const parsed = extractJsonObject(text);
+
+    if (!parsed) {
+      throw new HttpError(
+        502,
+        "AI_INVALID_RESPONSE",
+        localized(
+          language,
+          "La réponse du service IA n'a pas pu être lue. Réessaie dans un instant.",
+          "The AI service response could not be read. Please try again shortly."
+        )
+      );
+    }
+
+    return normalizeAnalysis(parsed, language);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    if (error.name === "AbortError") {
+      throw new HttpError(
+        504,
+        "AI_TIMEOUT",
+        localized(
+          language,
+          "L'analyse IA a pris trop de temps. Réessaie dans un instant.",
+          "AI analysis took too long. Please try again shortly."
+        )
+      );
+    }
+    console.error("Erreur d'appel Gemini :", error.message);
+    throw new HttpError(
+      502,
+      "AI_PROVIDER_UNAVAILABLE",
+      localized(
+        language,
+        "Le service d'analyse IA est temporairement indisponible. Réessaie dans un instant.",
+        "The AI analysis service is temporarily unavailable. Please try again shortly."
+      )
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function handleAnalyze(req, res) {
+  const payload = await readBody(req);
+  const language = payload.language === "en" ? "en" : "fr";
+  const imageBase64 = typeof payload.imageBase64 === "string" ? payload.imageBase64 : "";
+  const mimeType = detectImageMimeType(imageBase64, payload.imageMimeType || payload.mimeType);
+  const receivedBytes = imageBase64 ? Math.round((imageBase64.length * 3) / 4) : 0;
+
+  if (!AI_ENABLED && !ALLOW_DEMO) {
+    return sendJson(res, 503, {
+      ok: false,
+      code: "AI_NOT_CONFIGURED",
+      message: localized(
+        language,
+        "Le service d'analyse IA n'est pas encore configuré (clé API manquante côté serveur).",
+        "The AI analysis service is not configured yet (missing server API key)."
+      ),
+    });
+  }
+
+  if (AI_ENABLED && !imageBase64) {
+    return sendJson(res, 400, {
+      ok: false,
+      code: "IMAGE_REQUIRED",
+      message: localized(
+        language,
+        "Aucune photo n'a été transmise au serveur.",
+        "No photo was sent to the server."
+      ),
+    });
+  }
+
+  let authUser = null;
+  const hasAuthHeader = Boolean(req.headers.authorization);
+  if (AUTH_REQUIRED || hasAuthHeader) {
+    requireDb();
+    authUser = authenticate(req);
+
+    // Pré-contrôle sans débit : évite d'appeler l'IA (donc de payer un appel)
+    // pour un utilisateur qui n'a ni crédit ni pass actif.
+    const state = await getUserState(authUser.id);
+    if (!state.activePass && state.balance <= 0) {
+      return sendJson(res, 402, {
+        ok: false,
+        code: "PAYMENT_REQUIRED",
+        message: localized(
+          language,
+          "Crédits épuisés. Regarde une vidéo pour gagner une photo, ou prends un pass jour / semaine / mois.",
+          "Out of credits. Watch a video to earn one photo, or choose a day / week / month pass."
+        ),
+        balance: 0,
+        activePass: null,
+        options: ["rewarded_ad", "pass_day", "pass_week", "pass_month"],
+      });
+    }
+  }
+
+  let analysis = null;
+  let demo = false;
+  let aiMode = "demo";
+  let aiProviderError = false;
+
+  if (AI_ENABLED) {
+    try {
+      analysis = await analyzeWithGemini(imageBase64, mimeType, language);
+      aiMode = "gemini";
+    } catch (error) {
+      if (!ALLOW_DEMO) throw error;
+      console.error("Repli démo après échec IA :", error.code || error.message);
+      analysis = demoAnalysis(language);
+      demo = true;
+      aiMode = "demo-fallback";
+      aiProviderError = true;
+    }
+  } else {
+    analysis = demoAnalysis(language);
+    demo = true;
+  }
+
+  // Le crédit/pass n'est débité qu'après une analyse effectivement produite :
+  // un échec IA (sans repli démo) ne coûte donc aucun crédit à l'utilisateur.
+  let userState = null;
+  if (authUser) {
+    const charge = await chargeForAnalysis(authUser.id);
+    if (charge.insufficient) {
+      return sendJson(res, 402, {
+        ok: false,
+        code: "PAYMENT_REQUIRED",
+        message: localized(
+          language,
+          "Crédits épuisés. Regarde une vidéo pour gagner une photo, ou prends un pass jour / semaine / mois.",
+          "Out of credits. Watch a video to earn one photo, or choose a day / week / month pass."
+        ),
+        balance: 0,
+        activePass: null,
+        options: ["rewarded_ad", "pass_day", "pass_week", "pass_month"],
+      });
+    }
+    userState = {
+      userId: authUser.id,
+      charged: charge.charged,
+      viaPass: charge.viaPass,
+      balance: charge.balance,
+      activePass: charge.activePass,
+    };
+  }
+
+  const touristInfo = {
+    city: analysis.city,
+    country: analysis.country,
+    location: analysis.location,
+    yearBuilt: analysis.yearBuilt,
+    heightM: analysis.heightM,
+    latitude: analysis.latitude,
+    longitude: analysis.longitude,
+    openingHours: analysis.openingHours,
+    officialLink: analysis.officialLink || "",
+  };
+
+  return sendJson(res, 200, {
+    ok: true,
+    demo,
+    aiMode,
+    aiProvider: AI_ENABLED ? AI_PROVIDER : null,
+    aiProviderError,
+    model: AI_ENABLED && aiMode === "gemini" ? GEMINI_MODEL : null,
+    type: analysis.type,
+    resultType: analysis.type,
+    title: analysis.title,
+    summary: analysis.summary,
+    about: analysis.summary,
+    city: analysis.city,
+    country: analysis.country,
+    location: analysis.location,
+    yearBuilt: analysis.yearBuilt,
+    heightM: analysis.heightM,
+    latitude: analysis.latitude,
+    longitude: analysis.longitude,
+    openingHours: analysis.openingHours,
+    officialLink: analysis.officialLink || "",
+    touristInfo,
+    confidence: analysis.confidence,
+    receivedBytes,
+    language,
+    userState,
+  });
+}
+
+async function handleHealth(req, res) {
+  let db = "not_configured";
+  if (pool) {
+    try {
+      await pool.query("SELECT 1");
+      db = "ok";
+    } catch (e) {
+      db = "error";
+    }
+  }
+  return sendJson(res, 200, {
+    ok: true,
+    service: "Monuvias API",
+    version: VERSION,
+    status: "ok",
+    db,
+    authRequired: AUTH_REQUIRED,
+    brevoMail: BREVO_API_KEY && MAIL_FROM_EMAIL ? "configured" : "not_configured",
+    ai: AI_ENABLED ? "configured" : "not_configured",
+    aiProvider: AI_PROVIDER,
+    aiModel: AI_ENABLED ? GEMINI_MODEL : null,
+    demoMode: ALLOW_DEMO,
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+
+    if (req.method === "OPTIONS") return sendJson(res, 204, {});
+
+    if (req.method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
+      return await handleHealth(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/auth/register") return await handleRegister(req, res);
+    if (req.method === "POST" && url.pathname === "/auth/login") return await handleLogin(req, res);
+    if (req.method === "POST" && url.pathname === "/auth/forgot-password") return await handleForgotPassword(req, res);
+    if (req.method === "POST" && url.pathname === "/auth/reset-password") return await handleResetPassword(req, res);
+    if (req.method === "GET" && url.pathname === "/me") return await handleMe(req, res);
+    if (req.method === "POST" && url.pathname === "/credits/reward") return await handleReward(req, res);
+    if (req.method === "POST" && url.pathname === "/passes/activate") return await handleActivatePass(req, res);
+    if (req.method === "POST" && url.pathname === "/analyze") return await handleAnalyze(req, res);
+
+    return sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: "Route introuvable" });
+  } catch (e) {
+    if (e instanceof HttpError) {
+      return sendJson(res, e.status, { ok: false, code: e.code, message: e.message });
+    }
+    if (e.statusCode) {
+      return sendJson(res, e.statusCode, { ok: false, code: "BAD_REQUEST", message: e.message });
+    }
+    console.error("Erreur serveur :", e);
+    return sendJson(res, 500, { ok: false, code: "SERVER_ERROR", message: "Erreur interne du serveur." });
+  }
+});
+
+(async () => {
+  try {
+    await initDb();
+  } catch (e) {
+    console.error("Initialisation de la base échouée (le serveur démarre quand même) :", e.message);
+  }
+  server.listen(PORT, HOST, () => {
+    console.log(`Monuvias API démarrée sur ${HOST}:${PORT} (version ${VERSION})`);
+  });
+})();
