@@ -1,6 +1,7 @@
-// Monuvias API — backend V2 : comptes, crédits et pass (PostgreSQL + Railway)
+// Monuvias API — backend V2.1 : comptes, crédits, pass et e-mails Brevo
 // - Comptes e-mail/mot de passe (mot de passe haché, jeton JWT)
 // - Crédits contrôlés côté serveur (3 offerts à l'inscription)
+// - Réinitialisation du mot de passe par code à 6 chiffres envoyé via Brevo
 // - /analyze : mode démo tant que l'IA n'est pas branchée (ALLOW_DEMO=true)
 // - AUTH_REQUIRED=true : /analyze exigera un compte + crédit/pass valide
 
@@ -20,10 +21,15 @@ try {
 
 const PORT = process.env.PORT || 3000;
 const HOST = "0.0.0.0"; // obligatoire sur Railway
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const ALLOW_DEMO = process.env.ALLOW_DEMO === "true";
 const AUTH_REQUIRED = process.env.AUTH_REQUIRED === "true";
 const ALLOW_MANUAL_PASSES = process.env.ALLOW_MANUAL_PASSES === "true";
+const BREVO_API_KEY = process.env.BREVO_API_KEY || "";
+const MAIL_FROM_EMAIL = process.env.MAIL_FROM_EMAIL || "";
+const MAIL_FROM_NAME = process.env.MAIL_FROM_NAME || "Monuvias";
+const RESET_CODE_TTL_MINUTES = Number.parseInt(process.env.RESET_CODE_TTL_MINUTES || "15", 10) || 15;
+const RESET_MAX_ATTEMPTS = 5;
 
 const JWT_SECRET =
   process.env.JWT_SECRET || crypto.randomBytes(32).toString("hex");
@@ -44,6 +50,7 @@ const pool =
 
 const PASS_DURATIONS_DAYS = { day: 1, week: 7, month: 30 };
 const SIGNUP_CREDITS = 3;
+const resetRequestLog = new Map();
 
 class HttpError extends Error {
   constructor(status, code, message) {
@@ -124,6 +131,18 @@ async function initDb() {
       reference TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    CREATE TABLE IF NOT EXISTS password_resets (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      attempts INT NOT NULL DEFAULT 0,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_password_resets_email_created
+      ON password_resets(email, created_at DESC);
   `);
   console.log("Base de données Monuvias : tables prêtes.");
 }
@@ -144,6 +163,120 @@ function validateCredentials(email, password) {
   }
   if (typeof password !== "string" || password.length < 6) {
     throw new HttpError(400, "INVALID_PASSWORD", "Mot de passe trop court (6 caractères minimum).");
+  }
+}
+
+function localized(language, french, english) {
+  return language === "en" ? english : french;
+}
+
+function getClientIp(req) {
+  const forwardedFor = req.headers["x-forwarded-for"];
+  if (typeof forwardedFor === "string" && forwardedFor.trim()) {
+    return forwardedFor.split(",")[0].trim();
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
+
+function assertResetNotRateLimited(key, language) {
+  const now = Date.now();
+  const hourAgo = now - 60 * 60 * 1000;
+  const timestamps = (resetRequestLog.get(key) || []).filter((ts) => ts > hourAgo);
+
+  if (timestamps.length && now - timestamps[timestamps.length - 1] < 60 * 1000) {
+    throw new HttpError(
+      429,
+      "RESET_RATE_LIMITED",
+      localized(language, "Attends une minute avant de demander un nouveau code.", "Wait one minute before requesting a new code.")
+    );
+  }
+  if (timestamps.length >= 3) {
+    throw new HttpError(
+      429,
+      "RESET_RATE_LIMITED",
+      localized(language, "Trop de demandes. Réessaie dans une heure.", "Too many requests. Try again in an hour.")
+    );
+  }
+
+  timestamps.push(now);
+  resetRequestLog.set(key, timestamps);
+
+  if (resetRequestLog.size > 10000) {
+    for (const [loggedKey, values] of resetRequestLog.entries()) {
+      if (!values.some((ts) => ts > hourAgo)) resetRequestLog.delete(loggedKey);
+    }
+  }
+}
+
+function hashResetCode(email, code) {
+  return crypto
+    .createHash("sha256")
+    .update(`${email}:${code}:${JWT_SECRET}`)
+    .digest("hex");
+}
+
+function hashesEqual(leftHex, rightHex) {
+  const left = Buffer.from(leftHex, "hex");
+  const right = Buffer.from(rightHex, "hex");
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+async function sendResetEmailWithBrevo(email, code, language) {
+  if (!BREVO_API_KEY || !MAIL_FROM_EMAIL) {
+    throw new HttpError(
+      503,
+      "MAIL_NOT_CONFIGURED",
+      localized(language, "Service e-mail non configuré.", "Email service is not configured.")
+    );
+  }
+
+  const isEnglish = language === "en";
+  const subject = isEnglish
+    ? "Your Monuvias password reset code"
+    : "Votre code de réinitialisation Monuvias";
+  const textContent = isEnglish
+    ? `Hello,\n\nYour Monuvias password reset code is: ${code}\n\nIt expires in ${RESET_CODE_TTL_MINUTES} minutes. If you did not request it, ignore this email.\n\nMonuvias team`
+    : `Bonjour,\n\nVotre code de réinitialisation Monuvias est : ${code}\n\nIl expire dans ${RESET_CODE_TTL_MINUTES} minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.\n\nL'équipe Monuvias`;
+  const safeCode = escapeHtml(code);
+  const htmlContent = isEnglish
+    ? `<p>Hello,</p><p>Your Monuvias password reset code is:</p><p style="font-size:28px;font-weight:700;letter-spacing:4px;">${safeCode}</p><p>It expires in ${RESET_CODE_TTL_MINUTES} minutes. If you did not request it, please ignore this email.</p><p>Monuvias team</p>`
+    : `<p>Bonjour,</p><p>Votre code de réinitialisation Monuvias est :</p><p style="font-size:28px;font-weight:700;letter-spacing:4px;">${safeCode}</p><p>Il expire dans ${RESET_CODE_TTL_MINUTES} minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</p><p>L'équipe Monuvias</p>`;
+
+  const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: {
+      "api-key": BREVO_API_KEY,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      sender: { name: MAIL_FROM_NAME, email: MAIL_FROM_EMAIL },
+      to: [{ email }],
+      subject,
+      textContent,
+      htmlContent,
+      tags: ["password-reset", "monuvias"],
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!response.ok) {
+    const details = await response.text().catch(() => "");
+    console.error(`Brevo a refusé l'e-mail (HTTP ${response.status}) : ${details.slice(0, 300)}`);
+    throw new HttpError(
+      502,
+      "MAIL_SEND_FAILED",
+      localized(language, "Impossible d'envoyer l'e-mail pour le moment.", "Unable to send the email right now.")
+    );
   }
 }
 
@@ -294,6 +427,176 @@ async function handleLogin(req, res) {
   });
 }
 
+async function handleForgotPassword(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const language = body.language === "en" ? "en" : "fr";
+  const email = normalizeEmail(body.email);
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(
+      400,
+      "INVALID_EMAIL",
+      localized(language, "Adresse e-mail invalide.", "Invalid email address.")
+    );
+  }
+
+  if (!BREVO_API_KEY || !MAIL_FROM_EMAIL) {
+    throw new HttpError(
+      503,
+      "MAIL_NOT_CONFIGURED",
+      localized(language, "Service e-mail non configuré.", "Email service is not configured.")
+    );
+  }
+
+  assertResetNotRateLimited(`${email}|${getClientIp(req)}`, language);
+
+  const genericMessage = localized(
+    language,
+    "Si un compte existe avec cet e-mail, un code de réinitialisation vient d'être envoyé.",
+    "If an account exists with this email, a reset code has just been sent."
+  );
+
+  const userRes = await pool.query("SELECT id, email FROM users WHERE email = $1", [email]);
+  const user = userRes.rows[0];
+  if (!user) {
+    return sendJson(res, 200, {
+      ok: true,
+      message: genericMessage,
+      expiresInMinutes: RESET_CODE_TTL_MINUTES,
+    });
+  }
+
+  const code = crypto.randomInt(0, 1000000).toString().padStart(6, "0");
+  const codeHash = hashResetCode(email, code);
+  const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MINUTES * 60 * 1000);
+
+  await pool.query(
+    "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND used_at IS NULL",
+    [user.id]
+  );
+  await pool.query(
+    "INSERT INTO password_resets (user_id, email, code_hash, expires_at) VALUES ($1,$2,$3,$4)",
+    [user.id, email, codeHash, expiresAt]
+  );
+
+  try {
+    await sendResetEmailWithBrevo(email, code, language);
+  } catch (e) {
+    await pool.query(
+      "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
+      [user.id, codeHash]
+    ).catch(() => {});
+    throw e;
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    message: genericMessage,
+    expiresInMinutes: RESET_CODE_TTL_MINUTES,
+  });
+}
+
+async function handleResetPassword(req, res) {
+  requireDb();
+  const body = await readBody(req);
+  const language = body.language === "en" ? "en" : "fr";
+  const email = normalizeEmail(body.email);
+  const code = typeof body.code === "string" ? body.code.trim() : String(body.code ?? "").trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new HttpError(
+      400,
+      "INVALID_EMAIL",
+      localized(language, "Adresse e-mail invalide.", "Invalid email address.")
+    );
+  }
+  if (!/^\d{6}$/.test(code)) {
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code de réinitialisation invalide.", "Invalid reset code.")
+    );
+  }
+  if (typeof body.newPassword !== "string" || body.newPassword.length < 6) {
+    throw new HttpError(
+      400,
+      "INVALID_PASSWORD",
+      localized(language, "Mot de passe trop court (6 caractères minimum).", "Password is too short (6 characters minimum).")
+    );
+  }
+
+  const resetRes = await pool.query(
+    `SELECT r.id, r.user_id, r.code_hash, r.attempts
+     FROM password_resets r
+     JOIN users u ON u.id = r.user_id
+     WHERE r.email = $1 AND r.used_at IS NULL AND r.expires_at > now()
+     ORDER BY r.created_at DESC
+     LIMIT 1`,
+    [email]
+  );
+  const reset = resetRes.rows[0];
+
+  if (!reset) {
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code invalide ou expiré.", "Code invalid or expired.")
+    );
+  }
+
+  if (reset.attempts >= RESET_MAX_ATTEMPTS) {
+    await pool.query("UPDATE password_resets SET used_at = now() WHERE id = $1", [reset.id]);
+    throw new HttpError(
+      400,
+      "RESET_CODE_EXHAUSTED",
+      localized(language, "Code expiré. Demande un nouveau code.", "Code expired. Request a new code.")
+    );
+  }
+
+  if (!hashesEqual(hashResetCode(email, code), reset.code_hash)) {
+    const attempts = reset.attempts + 1;
+    await pool.query(
+      `UPDATE password_resets
+       SET attempts = $1,
+           used_at = CASE WHEN $1 >= $2 THEN now() ELSE used_at END
+       WHERE id = $3`,
+      [attempts, RESET_MAX_ATTEMPTS, reset.id]
+    );
+    throw new HttpError(
+      400,
+      "INVALID_RESET_CODE",
+      localized(language, "Code invalide ou expiré.", "Code invalid or expired.")
+    );
+  }
+
+  const passwordHash = await bcrypt.hash(body.newPassword, 10);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("UPDATE users SET password_hash = $1 WHERE id = $2", [passwordHash, reset.user_id]);
+    await client.query(
+      "UPDATE password_resets SET used_at = now() WHERE user_id = $1 AND used_at IS NULL",
+      [reset.user_id]
+    );
+    await client.query("COMMIT");
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  return sendJson(res, 200, {
+    ok: true,
+    message: localized(
+      language,
+      "Mot de passe réinitialisé. Connecte-toi avec ton nouveau mot de passe.",
+      "Password reset. Sign in with your new password."
+    ),
+  });
+}
+
 async function handleMe(req, res) {
   requireDb();
   const authUser = authenticate(req);
@@ -374,12 +677,17 @@ async function handleActivatePass(req, res) {
 
 async function handleAnalyze(req, res) {
   const payload = await readBody(req);
+  const language = payload.language === "en" ? "en" : "fr";
 
   if (!ALLOW_DEMO) {
     return sendJson(res, 503, {
       ok: false,
       code: "AI_NOT_CONFIGURED",
-      message: "Le service d'analyse IA n'est pas encore configuré (clé API manquante côté serveur).",
+      message: localized(
+        language,
+        "Le service d'analyse IA n'est pas encore configuré (clé API manquante côté serveur).",
+        "The AI analysis service is not configured yet (missing server API key)."
+      ),
     });
   }
 
@@ -396,7 +704,11 @@ async function handleAnalyze(req, res) {
       return sendJson(res, 402, {
         ok: false,
         code: "PAYMENT_REQUIRED",
-        message: "Crédits épuisés. Regarde une vidéo pour gagner une photo, ou prends un pass jour / semaine / mois.",
+        message: localized(
+          language,
+          "Crédits épuisés. Regarde une vidéo pour gagner une photo, ou prends un pass jour / semaine / mois.",
+          "Out of credits. Watch a video to earn one photo, or choose a day / week / month pass."
+        ),
         balance: 0,
         activePass: null,
         options: ["rewarded_ad", "pass_day", "pass_week", "pass_month"],
@@ -415,9 +727,12 @@ async function handleAnalyze(req, res) {
     ok: true,
     demo: true,
     type: "lieu",
-    title: "Analyse de démonstration",
-    summary:
+    title: localized(language, "Analyse de démonstration", "Demo analysis"),
+    summary: localized(
+      language,
       "Le backend Monuvias a bien reçu la photo. La vraie identification touristique sera branchée à l'étape suivante (clé IA côté serveur).",
+      "The Monuvias backend received your photo. Real tourist identification will be connected in the next step (server-side AI key)."
+    ),
     touristInfo: {
       openingHours: "À vérifier",
       location: "À confirmer",
@@ -425,7 +740,7 @@ async function handleAnalyze(req, res) {
     },
     confidence: null,
     receivedBytes,
-    language: payload.language || "fr",
+    language,
     userState,
   });
 }
@@ -447,6 +762,7 @@ async function handleHealth(req, res) {
     status: "ok",
     db,
     authRequired: AUTH_REQUIRED,
+    brevoMail: BREVO_API_KEY && MAIL_FROM_EMAIL ? "configured" : "not_configured",
   });
 }
 
@@ -461,6 +777,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/auth/register") return await handleRegister(req, res);
     if (req.method === "POST" && url.pathname === "/auth/login") return await handleLogin(req, res);
+    if (req.method === "POST" && url.pathname === "/auth/forgot-password") return await handleForgotPassword(req, res);
+    if (req.method === "POST" && url.pathname === "/auth/reset-password") return await handleResetPassword(req, res);
     if (req.method === "GET" && url.pathname === "/me") return await handleMe(req, res);
     if (req.method === "POST" && url.pathname === "/credits/reward") return await handleReward(req, res);
     if (req.method === "POST" && url.pathname === "/passes/activate") return await handleActivatePass(req, res);

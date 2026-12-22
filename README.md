@@ -23,9 +23,16 @@ Base PostgreSQL Railway (`DATABASE_URL` via référence `${{Postgres.DATABASE_UR
 - `JWT_SECRET` — secret long et aléatoire (sessions)
 - `DATABASE_URL` — référence `${{Postgres.DATABASE_URL}}`
 
+## Mot de passe oublié (Brevo)
+
+1. L'app appelle `POST /auth/forgot-password` avec `{email, language}`.
+2. Le serveur crée un code à 6 chiffres, le stocke haché en base et l'envoie via l'API transactionnelle Brevo.
+3. L'utilisateur saisit le code et son nouveau mot de passe dans l'app.
+4. L'app appelle `POST /auth/reset-password` avec `{email, code, newPassword, language}`.
+
 ## Prochaines étapes
 
 1. Brancher l'IA (clé côté Railway) dans `/analyze`.
-2. App Android : écran de connexion, stockage du jeton, affichage du solde.
-3. AdMob (vidéo récompensée) : le bouton « +1 photo » appellera `/credits/reward` après la pub.
+2. App Android : vérification AdMob actionnée par l'app, stockage du jeton, affichage du solde.
+3. AdMob (vidéo récompensée) : remplacer le bouton de test actuel par une vraie pub vérifiée côté serveur.
 4. Google Play Billing : vérification des achats côté serveur avant activation des pass.
