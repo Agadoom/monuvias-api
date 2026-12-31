@@ -1154,6 +1154,8 @@ async function handleHealth(req, res) {
     aiProvider: AI_PROVIDER,
     aiModel: AI_ENABLED ? GEMINI_MODEL : null,
     demoMode: ALLOW_DEMO,
+    googlePlay: isGooglePlayConfigured() ? "configured" : "not_configured",
+    googlePlayPackage: GOOGLE_PLAY_PACKAGE_NAME,
   });
 }
 
@@ -1172,6 +1174,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/auth/reset-password") return await handleResetPassword(req, res);
     if (req.method === "GET" && url.pathname === "/me") return await handleMe(req, res);
     if (req.method === "POST" && url.pathname === "/credits/reward") return await handleReward(req, res);
+    if (req.method === "POST" && url.pathname === "/passes/verify-google-play") return await handleVerifyGooglePlayPass(req, res);
     if (req.method === "POST" && url.pathname === "/passes/activate") return await handleActivatePass(req, res);
     if (req.method === "POST" && url.pathname === "/analyze") return await handleAnalyze(req, res);
 
