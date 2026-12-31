@@ -67,6 +67,16 @@ class HttpError extends Error {
   }
 }
 
+const GOOGLE_PLAY_PACKAGE_NAME = process.env.GOOGLE_PLAY_PACKAGE_NAME || "com.pekly.app";
+const GOOGLE_PLAY_PRODUCTS = {
+  monuvias_pass_day: "day",
+  monuvias_pass_week: "week",
+  monuvias_pass_month: "month",
+};
+const GOOGLE_PLAY_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const GOOGLE_PLAY_API_BASE_URL = "https://androidpublisher.googleapis.com/androidpublisher/v3";
+let googlePlayAccessTokenCache = { value: "", expiresAt: 0 };
+
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -129,6 +139,19 @@ async function initDb() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS idx_passes_user_expires ON passes(user_id, expires_at DESC);
+        CREATE TABLE IF NOT EXISTS google_pass_purchases (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id TEXT NOT NULL,
+      pass_type TEXT NOT NULL CHECK (pass_type IN ('day','week','month')),
+      purchase_token_hash TEXT NOT NULL UNIQUE,
+      order_id TEXT,
+      pass_id UUID REFERENCES passes(id) ON DELETE SET NULL,
+      consumed_by_server BOOLEAN NOT NULL DEFAULT false,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_google_pass_purchases_user
+      ON google_pass_purchases(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS credit_transactions (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
