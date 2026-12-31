@@ -667,6 +667,268 @@ async function handleReward(req, res) {
   }
 }
 
+function getGooglePlayServiceAccount() {
+  const raw = (process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || "").trim();
+  if (!raw) return null;
+
+  try {
+    const parsed = raw.startsWith("{")
+      ? JSON.parse(raw)
+      : JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+
+    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed.client_email || !parsed.private_key) return null;
+
+    return {
+      ...parsed,
+      private_key: String(parsed.private_key).replace(/\\n/g, "\n"),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function isGooglePlayConfigured() {
+  return Boolean(getGooglePlayServiceAccount());
+}
+
+function hashPurchaseToken(purchaseToken) {
+  return crypto
+    .createHmac("sha256", JWT_SECRET)
+    .update(purchaseToken)
+    .digest("hex");
+}
+
+async function getGooglePlayAccessToken(serviceAccount) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (googlePlayAccessTokenCache.value && googlePlayAccessTokenCache.expiresAt > nowSeconds + 60) {
+    return googlePlayAccessTokenCache.value;
+  }
+
+  const encodeJson = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  const unsignedToken = [
+    encodeJson({ alg: "RS256", typ: "JWT" }),
+    encodeJson({
+      iss: serviceAccount.client_email,
+      scope: "https://www.googleapis.com/auth/androidpublisher",
+      aud: GOOGLE_PLAY_TOKEN_URL,
+      exp: nowSeconds + 3600,
+      iat: nowSeconds,
+    }),
+  ].join(".");
+
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(unsignedToken);
+  signer.end();
+  const signature = signer.sign(serviceAccount.private_key).toString("base64url");
+  const assertion = `${unsignedToken}.${signature}`;
+
+  const response = await fetch(GOOGLE_PLAY_TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new HttpError(502, "GOOGLE_PLAY_AUTH_FAILED", "Impossible de s'authentifier auprès de Google Play.");
+  }
+
+  const data = await response.json();
+  if (!data.access_token) {
+    throw new HttpError(502, "GOOGLE_PLAY_AUTH_FAILED", "Réponse Google Play sans jeton d'accès.");
+  }
+
+  googlePlayAccessTokenCache = {
+    value: data.access_token,
+    expiresAt: nowSeconds + (Number(data.expires_in) || 3600),
+  };
+  return googlePlayAccessTokenCache.value;
+}
+
+async function googlePlayRequest(method, path) {
+  const serviceAccount = getGooglePlayServiceAccount();
+  if (!serviceAccount) {
+    throw new HttpError(503, "GOOGLE_PLAY_NOT_CONFIGURED", "Vérification Google Play non configurée sur le serveur.");
+  }
+
+  const accessToken = await getGooglePlayAccessToken(serviceAccount);
+  const response = await fetch(`${GOOGLE_PLAY_API_BASE_URL}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    const error = new Error(`Google Play API HTTP ${response.status}`);
+    error.statusCode = response.status;
+    throw error;
+  }
+
+  if (response.status === 204) return {};
+  return response.json();
+}
+
+function googlePlayProductPath(productId, purchaseToken) {
+  return `/applications/${encodeURIComponent(GOOGLE_PLAY_PACKAGE_NAME)}` +
+    `/purchases/products/${encodeURIComponent(productId)}` +
+    `/tokens/${encodeURIComponent(purchaseToken)}`;
+}
+
+async function consumeGooglePlayPurchase(productId, purchaseToken, purchaseRecordId) {
+  try {
+    await googlePlayRequest("POST", `${googlePlayProductPath(productId, purchaseToken)}:consume`);
+    if (purchaseRecordId) {
+      await pool.query(
+        "UPDATE google_pass_purchases SET consumed_by_server = true WHERE id = $1",
+        [purchaseRecordId]
+      );
+    }
+    return true;
+  } catch (e) {
+    console.error("Consommation Google Play impossible :", e.message);
+    return false;
+  }
+}
+
+
+async function handleVerifyGooglePlayPass(req, res) {
+  requireDb();
+  const authUser = authenticate(req);
+  const body = await readBody(req);
+
+  const productId = cleanString(body.productId, 100);
+  const purchaseToken = typeof body.purchaseToken === "string" ? body.purchaseToken.trim() : "";
+  const passType = GOOGLE_PLAY_PRODUCTS[productId];
+
+  if (!passType) {
+    throw new HttpError(400, "INVALID_GOOGLE_PLAY_PRODUCT", "Produit Google Play inconnu.");
+  }
+  if (purchaseToken.length < 20 || purchaseToken.length > 2500) {
+    throw new HttpError(400, "INVALID_PURCHASE_TOKEN", "Reçu d'achat Google Play invalide.");
+  }
+  if (!isGooglePlayConfigured()) {
+    throw new HttpError(503, "GOOGLE_PLAY_NOT_CONFIGURED", "Vérification Google Play non configurée sur le serveur.");
+  }
+
+  const tokenHash = hashPurchaseToken(purchaseToken);
+  const existingRes = await pool.query(
+    `SELECT id, user_id, product_id, consumed_by_server
+     FROM google_pass_purchases WHERE purchase_token_hash = $1`,
+    [tokenHash]
+  );
+
+  if (existingRes.rows.length) {
+    const existing = existingRes.rows[0];
+    if (existing.user_id !== authUser.id) {
+      throw new HttpError(409, "PURCHASE_TOKEN_ALREADY_USED", "Cet achat a déjà été utilisé pour un autre compte.");
+    }
+
+    let consumed = Boolean(existing.consumed_by_server);
+    if (!consumed) {
+      consumed = await consumeGooglePlayPurchase(existing.product_id, purchaseToken, existing.id);
+    }
+
+    const state = await getUserState(authUser.id);
+    return sendJson(res, 200, {
+      ok: true,
+      balance: state.balance,
+      activePass: state.activePass,
+      alreadyProcessed: true,
+      consumed,
+    });
+  }
+
+  let purchase;
+  try {
+    purchase = await googlePlayRequest("GET", googlePlayProductPath(productId, purchaseToken));
+  } catch (e) {
+    if (e.statusCode === 400 || e.statusCode === 404) {
+      throw new HttpError(400, "GOOGLE_PURCHASE_NOT_FOUND", "Achat Google Play introuvable ou invalide.");
+    }
+    throw new HttpError(502, "GOOGLE_PLAY_VERIFY_FAILED", "Vérification de l'achat Google Play impossible pour le moment.");
+  }
+
+  if (!purchase || purchase.purchaseState !== 0) {
+    throw new HttpError(400, "PURCHASE_NOT_COMPLETED", "L'achat Google Play n'est pas terminé.");
+  }
+  if (purchase.consumptionState === 1) {
+    throw new HttpError(409, "PURCHASE_ALREADY_CONSUMED", "Cet achat Google Play a déjà été consommé.");
+  }
+
+  const orderId = cleanString(purchase.orderId, 200) || `google-${tokenHash.slice(0, 24)}`;
+  let purchaseRecordId = null;
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const currentRes = await client.query(
+      `SELECT expires_at FROM passes WHERE user_id = $1 AND expires_at > now() ORDER BY expires_at DESC LIMIT 1 FOR UPDATE`,
+      [authUser.id]
+    );
+    const now = new Date();
+    const start = currentRes.rows.length && new Date(currentRes.rows[0].expires_at) > now
+      ? new Date(currentRes.rows[0].expires_at)
+      : now;
+    const expires = new Date(start.getTime() + PASS_DURATIONS_DAYS[passType] * 24 * 3600 * 1000);
+
+    const passRes = await client.query(
+      "INSERT INTO passes (user_id, type, starts_at, expires_at, source) VALUES ($1,$2,$3,$4,'google_play') RETURNING id",
+      [authUser.id, passType, start, expires]
+    );
+
+    const recordRes = await client.query(
+      `INSERT INTO google_pass_purchases
+         (user_id, product_id, pass_type, purchase_token_hash, order_id, pass_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [authUser.id, productId, passType, tokenHash, orderId, passRes.rows[0].id]
+    );
+    purchaseRecordId = recordRes.rows[0].id;
+
+    await client.query("COMMIT");
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+
+    if (e.code === "23505") {
+      const racedRes = await pool.query(
+        "SELECT user_id FROM google_pass_purchases WHERE purchase_token_hash = $1",
+        [tokenHash]
+      );
+      if (racedRes.rows.length && racedRes.rows[0].user_id === authUser.id) {
+        const state = await getUserState(authUser.id);
+        return sendJson(res, 200, {
+          ok: true,
+          balance: state.balance,
+          activePass: state.activePass,
+          alreadyProcessed: true,
+          consumed: true,
+        });
+      }
+      throw new HttpError(409, "PURCHASE_TOKEN_ALREADY_USED", "Cet achat a déjà été utilisé pour un autre compte.");
+    }
+
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  const consumed = await consumeGooglePlayPurchase(productId, purchaseToken, purchaseRecordId);
+  const state = await getUserState(authUser.id);
+
+  return sendJson(res, 200, {
+    ok: true,
+    balance: state.balance,
+    activePass: state.activePass,
+    alreadyProcessed: false,
+    consumed,
+  });
+}
+
 async function handleActivatePass(req, res) {
   requireDb();
   const authUser = authenticate(req);
